@@ -11,6 +11,11 @@ Alert rules:
   - VP1 or VP2 (exactly - not VPOB), Second, Third: Monday-Friday only
   - Any shift whose type contains "SG" (e.g. "SG Main"): any day
   - Everything else (TZ, TZOB, Day, NOC, Fourth, ...) is ignored
+
+Taking a shift (tap the button on the alert): the primary route uses the site's own
+Take Shift button on the advertised-shifts calendar; if that button is greyed out
+(e.g. VP shifts) the alert carries the backup route, which takes the shift from the
+main calendar instead.
 """
 
 import os
@@ -197,10 +202,15 @@ def format_conflict_line(shift_date_str):
         return "\n\nYour calendar already has:\n" + "\n".join(f"- {e}" for e in events)
     return "\n\nNo conflicts on your calendar that day."
 
-def build_take_action_header(shift):
+def build_take_action_header(shift, route="primary"):
     """Build an ntfy 'Actions' header containing a button that, when tapped,
     triggers a GitHub Actions run to take this specific shift. Returns None
-    if the required secrets aren't configured."""
+    if the required secrets aren't configured.
+
+    route: "primary" (the site's own Take Shift button on the advertised-shifts
+    calendar is clickable) or "backup" (that button is greyed out, so the shift
+    is taken from the main calendar instead). Decided once, when the alert is
+    sent, so tapping the button has nothing left to decide."""
     if not GH_DISPATCH_TOKEN or not GH_REPO:
         return None
 
@@ -211,6 +221,7 @@ def build_take_action_header(shift):
             "hospital": shift["hospital"],
             "shift_type": shift["shift_type"],
             "provider": shift["provider"],
+            "route": route,
         }
     }
     body_json = json.dumps(payload)
@@ -769,7 +780,310 @@ def attempt_auto_take(driver, shift, dry_run=True):
         save_debug(driver)
         return "error"
 
-def build_result_notification(shift, result):
+# ==================== BACKUP ROUTE (main calendar) ====================
+# Used when the site's own Take Shift button on the advertised-shifts calendar
+# is greyed out (this is the case for VP shifts). The same shift can still be
+# taken from the MAIN calendar: pick the hospital in the dropdown, go to the
+# month, click the shift card that has the warning-triangle, then click
+# "Take This Shift" in the dialog. There is no second confirmation - that click
+# takes the shift - so everything is checked BEFORE it.
+#
+# Main calendar structure (verified live): h2 month heading ("May 2027"),
+# buttons titled "Previous Month" / "Next Month", a hospital <select>, and
+# div.grid-cols-7 whose children are the day cells (days of neighbouring
+# months have class bg-gray-200 - ignored). A day cell is
+# [day-number button, div of shift-card buttons, add-off buttons]. A shift card
+# is a button with 2 spans: [type (+ a warning-triangle if advertised), provider].
+
+MAIN_URL = os.environ.get("PVMG_MAIN_URL") or WEBSITE_URL.split("#")[0]
+
+MAIN_HEADING_JS = r"""
+for (const h of document.querySelectorAll('h2')) {
+  const t = h.textContent.trim();
+  if (/^[A-Za-z]+ \d{4}$/.test(t)) return t;
+}
+return null;
+"""
+
+MAIN_SELECT_HOSPITAL_JS = r"""
+const want = arguments[0].trim().toLowerCase();
+for (const pass of [0, 1]) {
+  for (const s of document.querySelectorAll('select')) {
+    const opt = Array.from(s.options).find(o => {
+      const t = o.text.trim().toLowerCase();
+      return pass === 0 ? t === want : (t && (t.indexOf(want) !== -1 || want.indexOf(t) !== -1));
+    });
+    if (!opt) continue;
+    if (s.value === opt.value) return 'already';
+    s.value = opt.value;
+    s.dispatchEvent(new Event('input', {bubbles: true}));
+    s.dispatchEvent(new Event('change', {bubbles: true}));
+    return 'changed';
+  }
+}
+return null;
+"""
+
+# args: day number, shift type, provider (lower case, comma-free, as in the alert)
+MAIN_FIND_JS = r"""
+document.querySelectorAll('[data-sm-target]').forEach(e => e.removeAttribute('data-sm-target'));
+const norm = x => x.replace(/,/g, ' ').replace(/\s+/g, ' ').trim().toLowerCase();
+const want = arguments[2];
+let fallback = null, fallbackEl = null;
+for (const g of document.querySelectorAll('div.grid-cols-7')) {
+  for (const cell of g.children) {
+    const nb = cell.querySelector('button[title="Add shift to this day"]');
+    if (!nb) continue;
+    if (cell.className.toString().indexOf('bg-gray-200') !== -1) continue;
+    if (parseInt(nb.textContent.trim(), 10) !== arguments[0]) continue;
+    for (const card of cell.querySelectorAll('button')) {
+      const k = card.children;
+      if (k.length < 2) continue;
+      const t = (k[0].querySelector('span.truncate') || k[0]).textContent.trim();
+      if (t !== arguments[1]) continue;
+      const p = norm(k[1].textContent);
+      const info = {adv: k[0].textContent.indexOf('⚠') !== -1,
+                    prov: k[1].textContent.trim(),
+                    provOk: (p === want || p.indexOf(want + ' ') === 0)};
+      if (info.adv && info.provOk) { card.setAttribute('data-sm-target', '1'); return info; }
+      if (!fallback) { fallback = info; fallbackEl = card; }
+    }
+  }
+}
+if (fallbackEl) fallbackEl.setAttribute('data-sm-target', '1');
+return fallback;
+"""
+
+MAIN_DIALOG_JS = r"""
+document.querySelectorAll('[data-sm-take]').forEach(e => e.removeAttribute('data-sm-take'));
+for (const o of document.querySelectorAll('div.fixed')) {
+  if (o.textContent.indexOf('Shift Details') === -1) continue;
+  const h = o.querySelector('h2');
+  let date = '';
+  for (const p of o.querySelectorAll('p')) {
+    if (/^[A-Za-z]+ [A-Za-z]+ \d{1,2} \d{4}$/.test(p.textContent.trim())) { date = p.textContent.trim(); break; }
+  }
+  const btn = Array.from(o.querySelectorAll('button')).find(b => /^(Take|Request) This Shift$/i.test(b.textContent.trim()));
+  if (btn) btn.setAttribute('data-sm-take', '1');
+  return {type: h ? h.textContent.trim() : '', date: date,
+          label: btn ? btn.textContent.trim() : '', disabled: btn ? !!btn.disabled : null};
+}
+return null;
+"""
+
+MAIN_CLOSE_JS = r"""
+for (const o of document.querySelectorAll('div.fixed')) {
+  if (o.textContent.indexOf('Shift Details') === -1) continue;
+  const b = Array.from(o.querySelectorAll('button')).find(x => x.textContent.trim() === 'Close');
+  if (b) return b;
+}
+return null;
+"""
+
+def main_read_heading(driver):
+    return driver.execute_script(MAIN_HEADING_JS)
+
+def main_ready(driver):
+    return bool(driver.find_elements(By.CSS_SELECTOR, "button[title='Next Month']"))
+
+def login_for_main_calendar(driver):
+    """Log in and land on the main calendar. Fast path: straight to the login
+    page, then the main calendar. If anything about that fails, fall back to
+    the normal login route."""
+    try:
+        driver.get(LOGIN_URL)
+        email_field = WebDriverWait(driver, 8).until(
+            EC.presence_of_element_located((By.XPATH, "//input[@placeholder='you@example.com']"))
+        )
+        fill_and_submit_login(driver, email_field)
+        driver.get(MAIN_URL)
+        WebDriverWait(driver, 15).until(main_ready)
+        return
+    except Exception as e:
+        logger.info(f"Direct route to the main calendar didn't work ({type(e).__name__}) - using the normal login route")
+    login_to_website(driver)
+    driver.get(MAIN_URL)
+    WebDriverWait(driver, 20).until(main_ready)
+
+def main_click_arrow(driver, title):
+    before = main_read_heading(driver)
+    button = driver.find_element(By.CSS_SELECTOR, f"button[title='{title}']")
+    safe_click(driver, button)
+    for _ in range(100):
+        time.sleep(0.1)
+        now = main_read_heading(driver)
+        if now and now != before:
+            return now
+    raise ScanError(f"Clicked '{title}' but the main calendar never moved off {before}")
+
+def main_go_to_month(driver, year, month):
+    missing = 0
+    for _ in range(60):
+        heading = main_read_heading(driver)
+        if not heading:
+            missing += 1
+            if missing > 20:
+                raise ScanError("Could not read the month heading on the main calendar")
+            time.sleep(0.3)
+            continue
+        missing = 0
+        cur = parse_heading(heading)
+        if cur == (year, month):
+            return
+        main_click_arrow(driver, "Next Month" if cur < (year, month) else "Previous Month")
+    raise ScanError(f"Could not navigate to {MONTH_NAMES[month-1]} {year} on the main calendar")
+
+def main_find_card(driver, shift):
+    d = parse_shift_date(shift["date"])
+    return driver.execute_script(
+        MAIN_FIND_JS, d.day, shift["shift_type"], norm_provider(shift["provider"]).lower()
+    )
+
+def main_find_card_settled(driver, shift, timeout=10):
+    """Find the shift's card, polling until it appears and reads the same twice
+    in a row (the site fills a month in a moment after it is shown)."""
+    end = time.time() + timeout
+    previous = None
+    while True:
+        info = main_find_card(driver, shift)
+        if info is not None and info == previous:
+            return info
+        previous = info
+        if time.time() >= end:
+            return info
+        time.sleep(0.4)
+
+def dialog_date_matches(text, shift):
+    """'Saturday May 15 2027' vs the alert's 'Sat May 15 2027'"""
+    try:
+        want = parse_shift_date(shift["date"])
+        parts = (text or "").split()
+        if len(parts) == 4:
+            parts = parts[1:]
+        for fmt in ("%B %d %Y", "%b %d %Y"):
+            try:
+                return datetime.strptime(" ".join(parts), fmt).date() == want
+            except ValueError:
+                continue
+    except Exception:
+        pass
+    return False
+
+def close_main_dialog(driver):
+    try:
+        button = driver.execute_script(MAIN_CLOSE_JS)
+        if button is not None:
+            safe_click(driver, button)
+    except Exception:
+        pass
+
+def attempt_backup_take(driver, shift, dry_run=True, already_logged_in=False):
+    """Take a shift from the MAIN calendar. Returns the same statuses as
+    attempt_auto_take:  taken, dry_run_ok, unavailable, mismatch, not_found,
+    unverified, error.
+    Nothing is clicked unless: the hospital is in the dropdown, the shift's
+    card is there with the warning triangle, the provider on the card matches
+    the alert, and the dialog shows the right date and shift type with an
+    enabled 'Take This Shift' button."""
+    logger.info(f"Attempting BACKUP-route take (dry_run={dry_run}) for shift: {shift}")
+    try:
+        if already_logged_in:
+            driver.get(MAIN_URL)
+            WebDriverWait(driver, 20).until(main_ready)
+        else:
+            login_for_main_calendar(driver)
+
+        d = parse_shift_date(shift["date"])
+        picked = driver.execute_script(MAIN_SELECT_HOSPITAL_JS, shift["hospital"])
+        if picked is None:
+            logger.error(f"Hospital '{shift['hospital']}' is not in the main calendar's dropdown")
+            save_debug(driver)
+            return "mismatch"
+        if picked == "changed":
+            time.sleep(1.5)   # let the old hospital's data be replaced before reading
+        main_go_to_month(driver, d.year, d.month)
+
+        info = main_find_card_settled(driver, shift)
+        if info is None:
+            logger.warning("Could not find this shift on the main calendar - it may already be taken")
+            return "not_found"
+        logger.info(f"Card found: {info}")
+        if not info["adv"]:
+            logger.warning("The card has no advertised-triangle any more - it was probably taken")
+            return "not_found"
+        if not info["provOk"]:
+            logger.warning(f"The card's provider ({info['prov']}) is not the one in the alert - the shift changed")
+            return "not_found"
+
+        card = driver.find_element(By.CSS_SELECTOR, "[data-sm-target='1']")
+        safe_click(driver, card)
+
+        details = None
+        for _ in range(25):
+            details = driver.execute_script(MAIN_DIALOG_JS)
+            if details and details.get("label"):
+                break
+            time.sleep(0.4)
+        if not details:
+            logger.error("The shift dialog never opened")
+            save_debug(driver)
+            return "error"
+        logger.info(f"Dialog shows: {details}")
+
+        if details.get("type") != shift["shift_type"] or not dialog_date_matches(details.get("date"), shift):
+            logger.error(f"Dialog mismatch - expected {shift['shift_type']} {shift['date']}, got {details}")
+            save_debug(driver)
+            close_main_dialog(driver)
+            return "mismatch"
+
+        if not details.get("label", "").lower().startswith("take") or details.get("disabled"):
+            logger.info("The dialog has no usable 'Take This Shift' button - not takeable")
+            close_main_dialog(driver)
+            return "unavailable"
+
+        if dry_run:
+            close_main_dialog(driver)
+            logger.info("DRY RUN: reached the 'Take This Shift' dialog, everything matched - closed it without clicking")
+            return "dry_run_ok"
+
+        take_button = driver.find_element(By.CSS_SELECTOR, "[data-sm-take='1']")
+        safe_click(driver, take_button)
+        logger.info("Clicked 'Take This Shift' - checking that it was really taken")
+
+        # Taken = the card no longer has the triangle AND its provider changed
+        # (it should now be you). Require two reads in a row.
+        good = 0
+        for _ in range(30):
+            time.sleep(0.4)
+            after = main_find_card(driver, shift)
+            if after is not None and not after["adv"] and after["prov"] != info["prov"]:
+                good += 1
+                if good >= 2:
+                    logger.info(f"Card now shows {after['prov']} with no triangle - taken")
+                    return "taken"
+            else:
+                good = 0
+        save_debug(driver)
+        return "unverified"
+
+    except Exception as e:
+        logger.error(f"Error during backup-route take attempt: {e}")
+        save_debug(driver)
+        return "error"
+
+def attempt_take(driver, shift, route="primary", dry_run=True):
+    """Take a shift by the route chosen when the alert was sent.
+    Returns (status, route_actually_used). A primary-route take whose button
+    turns out to be greyed out by now falls back to the backup route."""
+    if route == "backup":
+        return attempt_backup_take(driver, shift, dry_run=dry_run), "backup"
+    result = attempt_auto_take(driver, shift, dry_run=dry_run)
+    if result == "unavailable":
+        logger.info("Primary route's button is greyed out - switching to the backup route")
+        return attempt_backup_take(driver, shift, dry_run=dry_run, already_logged_in=True), "backup"
+    return result, "primary"
+
+def build_result_notification(shift, result, route="primary"):
     t = shift['shift_type']
     details = f"Date: {shift['date']}\nHospital: {shift['hospital']}\nProvider: {norm_provider(shift['provider'])}"
     title = {
@@ -783,13 +1097,18 @@ def build_result_notification(shift, result):
     }.get(result, f"Take Result - {t}")
     body = {
         "taken": f"Successfully took the shift.\n{details}",
-        "dry_run_ok": ("DRY RUN: I logged in, found the shift, opened the Confirm box, and everything "
-                       "matched. I clicked Cancel, so the shift was NOT taken. Set the TAKE_DRY_RUN "
-                       f"secret to false to take shifts for real.\n{details}"),
-        "unavailable": f"The shift is still listed but its Take button is greyed out, so it can't be taken.\n{details}",
-        "mismatch": f"Found the shift but the confirmation box didn't match - backed out without taking it. Check manually.\n{details}",
-        "not_found": f"Could not find this shift on the calendar - it may already be taken.\n{details}",
-        "unverified": f"I clicked Confirm but could not verify the shift was taken. Please check the site.\n{details}",
+        "dry_run_ok": (("DRY RUN: I logged in, found the shift, opened its 'Take This Shift' dialog, and "
+                        "everything matched. I closed it without clicking, so the shift was NOT taken. "
+                        if route == "backup" else
+                        "DRY RUN: I logged in, found the shift, opened the Confirm box, and everything "
+                        "matched. I clicked Cancel, so the shift was NOT taken. ") +
+                       f"Set the TAKE_DRY_RUN secret to false to take shifts for real.\n{details}"),
+        "unavailable": (f"The shift is still listed but it can't be taken (no usable Take button, even in the backup route).\n{details}"
+                        if route == "backup" else
+                        f"The shift is still listed but its Take button is greyed out, so it can't be taken.\n{details}"),
+        "mismatch": f"Found the shift but what the site showed didn't match - backed out without taking it. Check manually.\n{details}",
+        "not_found": f"Could not find this shift as advertised with that provider - it may already be taken or changed.\n{details}",
+        "unverified": f"I clicked {'Take This Shift' if route == 'backup' else 'Confirm'} but could not verify the shift was taken. Please check the site.\n{details}",
         "error": f"An error occurred trying to take this shift. Check manually.\n{details}",
     }.get(result, str(result))
     return title, body
@@ -863,14 +1182,15 @@ def run_check():
                     f"{format_conflict_line(shift['date'])}"
                 )
                 action_header = None
-                if shift['can_take'] and not will_auto_take:
-                    action_header = build_take_action_header(shift)
+                if not will_auto_take:
+                    # The site's own Take button clickable -> primary route.
+                    # Greyed out (e.g. VP shifts) -> backup route via the main calendar.
+                    route = "primary" if shift['can_take'] else "backup"
+                    action_header = build_take_action_header(shift, route)
                     if action_header and TAKE_DRY_RUN:
                         body += "\n\nDRY RUN MODE: tapping the button will NOT take this shift (test only)."
-                elif will_auto_take and TAKE_DRY_RUN:
+                elif TAKE_DRY_RUN:
                     body += "\n\nDRY RUN MODE: I will NOT auto-take this one (test only)."
-                elif not shift['can_take']:
-                    body += "\n\nNote: the site shows this one as not takeable by you."
                 notify(title, body, actions_header=action_header)
 
             sg_new = [s for s in new_shifts if 'SG' in s['shift_type'] and s['can_take']]
@@ -913,15 +1233,18 @@ def run_take_single_shift():
         "shift_type": os.environ.get("TAKE_SHIFT_TYPE", ""),
         "provider": os.environ.get("TAKE_SHIFT_PROVIDER", ""),
     }
-    logger.info(f"Take-single-shift mode triggered for: {shift} (dry run: {TAKE_DRY_RUN})")
+    route = os.environ.get("TAKE_SHIFT_ROUTE", "").strip().lower()
+    if route != "backup":
+        route = "primary"
+    logger.info(f"Take-single-shift mode triggered for: {shift} (route: {route}, dry run: {TAKE_DRY_RUN})")
 
     driver = make_driver()
     try:
-        result = attempt_auto_take(driver, shift, dry_run=TAKE_DRY_RUN)
+        result, route_used = attempt_take(driver, shift, route=route, dry_run=TAKE_DRY_RUN)
     finally:
         driver.quit()
 
-    title, body = build_result_notification(shift, result)
+    title, body = build_result_notification(shift, result, route_used)
     notify(title, body)
 
 if __name__ == "__main__":
