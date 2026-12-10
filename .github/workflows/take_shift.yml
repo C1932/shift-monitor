@@ -26,6 +26,7 @@ jobs:
           PVMG_EMAIL: ${{ secrets.PVMG_EMAIL }}
           PVMG_PASSWORD: ${{ secrets.PVMG_PASSWORD }}
           NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+          TAKE_DRY_RUN: ${{ secrets.TAKE_DRY_RUN }}
           TAKE_SHIFT_DATE: ${{ github.event.client_payload.date }}
           TAKE_SHIFT_HOSPITAL: ${{ github.event.client_payload.hospital }}
           TAKE_SHIFT_TYPE: ${{ github.event.client_payload.shift_type }}
