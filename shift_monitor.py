@@ -221,8 +221,9 @@ def build_take_action_header(shift):
     url = f"https://api.github.com/repos/{GH_REPO}/dispatches"
     # ntfy's Actions header separates fields with commas, so the JSON body
     # (which contains commas) must be wrapped in quotes.
+    label = "Take Shift - DRY RUN" if TAKE_DRY_RUN else "Take Shift"
     return (
-        f"http, Take Shift, {url}, method=POST, "
+        f"http, {label}, {url}, method=POST, "
         f"headers.Authorization=Bearer {GH_DISPATCH_TOKEN}, "
         f"headers.Accept=application/vnd.github+json, "
         f"body='{body_json_safe}', clear=true"
@@ -795,6 +796,10 @@ def run_check():
                 action_header = None
                 if shift['can_take'] and not will_auto_take:
                     action_header = build_take_action_header(shift)
+                    if action_header and TAKE_DRY_RUN:
+                        body += "\n\nDRY RUN MODE: tapping the button will NOT take this shift (test only)."
+                elif will_auto_take and TAKE_DRY_RUN:
+                    body += "\n\nDRY RUN MODE: I will NOT auto-take this one (test only)."
                 elif not shift['can_take']:
                     body += "\n\nNote: the site shows this one as not takeable by you."
                 notify(title, body, actions_header=action_header)
