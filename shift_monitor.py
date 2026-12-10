@@ -83,7 +83,7 @@ def safe_click(driver, element):
     """Scroll element into view, then click it. Falls back to a JS click
     if a normal click is blocked by an overlapping element."""
     driver.execute_script("arguments[0].scrollIntoView({block: 'center'});", element)
-    time.sleep(0.3)
+    time.sleep(0.1)
     try:
         element.click()
     except Exception:
@@ -275,40 +275,60 @@ def notify(title, body, actions_header=None):
 
 # ==================== LOGIN ====================
 
-def login_to_website(driver):
-    """Log in if needed; if already logged in (session cookie), just continues."""
-    logger.info("Navigating to advertised shifts page...")
-    driver.get(WEBSITE_URL)
-    time.sleep(2)
+LOGIN_URL = WEBSITE_URL.split("#")[0] + "#/login"
 
+def fill_and_submit_login(driver, email_field):
+    """Type the credentials into the login page and submit, then wait until
+    the login form is gone (instead of a blind pause)."""
+    email_field.send_keys(LOGIN_EMAIL)
+    password_field = driver.find_element(By.XPATH, "//input[@placeholder='Enter your password']")
+    password_field.send_keys(LOGIN_PASSWORD)
+    submit_button = driver.find_element(By.XPATH, "//button[normalize-space(.)='Sign In']")
+    safe_click(driver, submit_button)
+    logger.info("Submitted login form")
     try:
-        sign_in_button = WebDriverWait(driver, 5).until(
-            EC.element_to_be_clickable((By.XPATH, "//button[contains(text(), 'Sign In to Calendar')]"))
+        WebDriverWait(driver, 15).until(
+            EC.invisibility_of_element_located((By.XPATH, "//input[@placeholder='Enter your password']"))
         )
-        logger.info("Sign In button found - logging in")
-        safe_click(driver, sign_in_button)
+    except Exception:
+        logger.warning("Login form still showing after 15s - continuing anyway")
 
-        # Clicking navigates to a separate /#/login page
-        email_field = WebDriverWait(driver, 10).until(
+def login_to_website(driver):
+    """Log in. Fast path: go straight to the login page. If that doesn't
+    work for any reason, fall back to the normal route (open the shifts page,
+    click 'Sign In to Calendar'). Either way, ends on the shifts page."""
+    logger.info("Logging in...")
+    fast_path_ok = False
+    try:
+        driver.get(LOGIN_URL)
+        email_field = WebDriverWait(driver, 8).until(
             EC.presence_of_element_located((By.XPATH, "//input[@placeholder='you@example.com']"))
         )
-        email_field.send_keys(LOGIN_EMAIL)
-
-        password_field = driver.find_element(By.XPATH, "//input[@placeholder='Enter your password']")
-        password_field.send_keys(LOGIN_PASSWORD)
-
-        submit_button = driver.find_element(By.XPATH, "//button[normalize-space(.)='Sign In']")
-        safe_click(driver, submit_button)
-        logger.info("Submitted login form")
-
-        time.sleep(3)
-        # After login it redirects to homepage - go back to the shifts page
+        fill_and_submit_login(driver, email_field)
+        fast_path_ok = True
         driver.get(WEBSITE_URL)
-        time.sleep(2)
-
     except Exception as e:
-        logger.warning(f"Login flow raised an exception (may already be logged in, or a selector is wrong): {e}")
-        save_debug(driver)
+        logger.info(f"Direct login page didn't work ({type(e).__name__}) - using the normal sign-in route")
+
+    if not fast_path_ok:
+        driver.get(WEBSITE_URL)
+        try:
+            sign_in_button = WebDriverWait(driver, 10).until(
+                EC.element_to_be_clickable((By.XPATH, "//button[contains(text(), 'Sign In to Calendar')]"))
+            )
+            logger.info("Sign In button found - logging in")
+            safe_click(driver, sign_in_button)
+
+            # Clicking navigates to a separate /#/login page
+            email_field = WebDriverWait(driver, 10).until(
+                EC.presence_of_element_located((By.XPATH, "//input[@placeholder='you@example.com']"))
+            )
+            fill_and_submit_login(driver, email_field)
+            # After login it redirects to homepage - go back to the shifts page
+            driver.get(WEBSITE_URL)
+        except Exception as e:
+            logger.warning(f"Login flow raised an exception (may already be logged in, or a selector is wrong): {e}")
+            save_debug(driver)
 
     try:
         WebDriverWait(driver, 15).until(
@@ -449,8 +469,8 @@ def click_month_arrow(driver, title, allow_end=False):
     before = read_heading(driver)
     button = driver.find_element(By.XPATH, f"//button[@title='{title}']")
     safe_click(driver, button)
-    for _ in range(60):
-        time.sleep(0.2)
+    for _ in range(120):
+        time.sleep(0.1)
         now = read_heading(driver)
         if now and now != before:
             return now
@@ -569,15 +589,18 @@ def find_take_button(driver, shift):
         norm_provider(shift["provider"]).lower()
     )
 
-def find_take_button_settled(driver, shift):
-    """Wait for the month's shifts to finish loading, then look for the shift
-    (a few passes, in case the site is slow to fill the calendar in)."""
-    for _ in range(3):
-        scrape_month(driver)          # waits until the grid stops changing
+def find_take_button_settled(driver, shift, timeout=10):
+    """Look for the shift, polling quickly. Returns as soon as it appears
+    (the site fills the month in a moment after it is shown); gives up after
+    `timeout` seconds."""
+    end = time.time() + timeout
+    while True:
         button = find_take_button(driver, shift)
         if button is not None:
             return button
-    return None
+        if time.time() >= end:
+            return None
+        time.sleep(0.4)
 
 def shift_still_listed(driver, shift):
     scrape_month(driver)              # let the month finish loading first
@@ -678,8 +701,22 @@ def attempt_auto_take(driver, shift, dry_run=True):
             save_debug(driver)
             return "unverified"
 
-        # The shift should disappear from the advertised calendar.
-        time.sleep(2)
+        # Fast check: the card should vanish from the calendar that is already
+        # on screen. Require it to be gone on two reads in a row, with the
+        # calendar itself still showing (so a half-reloaded page can't fool us).
+        gone_reads = 0
+        for _ in range(12):
+            time.sleep(0.5)
+            if read_heading(driver) and driver.find_elements(By.CSS_SELECTOR, "div.grid.grid-cols-7") \
+                    and find_take_button(driver, shift) is None:
+                gone_reads += 1
+                if gone_reads >= 2:
+                    logger.info("Shift is gone from the advertised calendar - taken")
+                    return "taken"
+            else:
+                gone_reads = 0
+
+        # Slower fallback: refresh the page data and look again.
         for attempt in range(2):
             try:
                 refresh = driver.find_element(By.XPATH, "//button[contains(., 'Refresh')]")
@@ -737,6 +774,10 @@ def make_driver():
     chrome_options.add_argument("--no-sandbox")
     chrome_options.add_argument("--disable-dev-shm-usage")
     chrome_options.add_argument("--window-size=1600,1200")
+    # Return from page loads as soon as the page structure is ready (we wait
+    # for the specific elements we need anyway), and skip images.
+    chrome_options.page_load_strategy = "eager"
+    chrome_options.add_argument("--blink-settings=imagesEnabled=false")
     chrome_options.add_argument("--disable-blink-features=AutomationControlled")
     driver = webdriver.Chrome(options=chrome_options)
     driver.set_page_load_timeout(30)
