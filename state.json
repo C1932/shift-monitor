@@ -1,12 +1,6 @@
 {
-  "total_seen": 28,
+  "total_seen": 23,
   "shifts": [
-    {
-      "date": "Thu Dec 31 2026",
-      "hospital": "Huntington Hospital",
-      "shift_type": "Third",
-      "provider": "Wang"
-    },
     {
       "date": "Mon May 31 2027",
       "hospital": "Huntington Hospital",
