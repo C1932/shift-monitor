@@ -1,8 +1,16 @@
 #!/usr/bin/env python3
 """
-PVMG Schedule Shift Monitor - Single Run Version
-Designed to be triggered every 30 minutes by GitHub Actions (see .github/workflows/monitor.yml)
-Each run: logs in, scans all shift pages, alerts on NEW matching shifts via ntfy.sh, saves state.
+PVMG Schedule Shift Monitor - Calendar View version
+Triggered every 20 minutes by cron-job.org -> GitHub Actions (see .github/workflows/monitor.yml)
+
+Each run: logs in, opens Calendar View, scans the current month plus the next
+MONTHS_AHEAD months, alerts on NEW matching shifts via ntfy.sh (and email),
+and saves state. List View is no longer used anywhere.
+
+Alert rules:
+  - VP1 or VP2 (exactly - not VPOB), Second, Third: Monday-Friday only
+  - Any shift whose type contains "SG" (e.g. "SG Main"): any day
+  - Everything else (TZ, TZOB, Day, NOC, Fourth, ...) is ignored
 """
 
 import os
@@ -24,14 +32,23 @@ from selenium.webdriver.chrome.options import Options
 
 # ==================== CONFIGURATION ====================
 # These come from GitHub Actions "Secrets" - never hardcoded here
-WEBSITE_URL = "https://pvmg-schedule.com/#/management/advertised-shifts"
+WEBSITE_URL = os.environ.get("PVMG_URL", "https://pvmg-schedule.com/#/management/advertised-shifts")
 LOGIN_EMAIL = os.environ["PVMG_EMAIL"]
 LOGIN_PASSWORD = os.environ["PVMG_PASSWORD"]
 NTFY_TOPIC = os.environ["NTFY_TOPIC"]
 
-# Kill switch: set the AUTO_TAKE_SG secret to "false" to instantly disable
-# auto-taking without touching code. Defaults to on if not set.
+# How many months AFTER the current month to scan (8 = this month + next 8)
+MONTHS_AHEAD = int(os.environ.get("MONTHS_AHEAD", "8"))
+
+# Kill switch: set the AUTO_TAKE_SG secret to "false" to disable auto-taking
+# SG shifts. Defaults to on if not set.
 AUTO_TAKE_SG = os.environ.get("AUTO_TAKE_SG", "true").strip().lower() == "true"
+
+# DRY RUN switch for ALL shift-taking (the Take Shift notification button AND
+# SG auto-take). When on, the script does everything up to the "Confirm Take
+# Shift" box, checks it matches, then clicks CANCEL and tells you it worked.
+# Safe by default: ONLY the exact text "false" turns dry run off.
+TAKE_DRY_RUN = os.environ.get("TAKE_DRY_RUN", "true").strip().lower() != "false"
 
 # Google Calendar conflict check (optional - only runs if GCAL_ICAL_URL is set)
 GCAL_ICAL_URL = os.environ.get("GCAL_ICAL_URL", "")
@@ -55,9 +72,16 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
+
+class ScanError(Exception):
+    """The calendar could not be read reliably (e.g. a month never loaded)."""
+
+
+# ==================== SMALL HELPERS ====================
+
 def safe_click(driver, element):
     """Scroll element into view, then click it. Falls back to a JS click
-    if a normal click is blocked by an overlapping element (icon, header, etc.)."""
+    if a normal click is blocked by an overlapping element."""
     driver.execute_script("arguments[0].scrollIntoView({block: 'center'});", element)
     time.sleep(0.3)
     try:
@@ -65,27 +89,19 @@ def safe_click(driver, element):
     except Exception:
         driver.execute_script("arguments[0].click();", element)
 
-def get_table_signature(driver):
-    """A snapshot of the table's current visible content, used to detect
-    when a page change has actually finished rendering (not just been clicked)."""
+def save_debug(driver):
     try:
-        rows = driver.find_elements(By.XPATH, "//table//tbody//tr")
-        return "|".join(row.text for row in rows)
+        driver.save_screenshot("debug_screenshot.png")
+        with open("debug_page.html", "w", encoding="utf-8") as f:
+            f.write(driver.page_source)
+        logger.warning("Saved debug_screenshot.png and debug_page.html for inspection")
     except Exception:
-        return None
+        pass
 
-def wait_for_table_change(driver, previous_signature, timeout=10):
-    """Poll until the table's content differs from the given previous snapshot,
-    or until timeout. Returns True if a change was detected."""
-    start = time.time()
-    while time.time() - start < timeout:
-        current = get_table_signature(driver)
-        if current is not None and current != previous_signature and current != "":
-            return True
-        time.sleep(0.3)
-    return False
+# ==================== DATES & FILTER LOGIC ====================
 
-# ==================== FILTER LOGIC ====================
+MONTH_NAMES = ["January", "February", "March", "April", "May", "June", "July",
+               "August", "September", "October", "November", "December"]
 
 DAY_RE = re.compile(r'^\s*(Mon|Tue|Wed|Thu|Fri|Sat|Sun)', re.IGNORECASE)
 
@@ -93,9 +109,17 @@ def normalize_date(date_string):
     """'Mon, Sep 7, 2026' and 'Mon Sep 7 2026' -> 'Mon Sep 7 2026'"""
     return re.sub(r'\s+', ' ', (date_string or '').replace(',', ' ')).strip()
 
+def parse_shift_date(date_string):
+    """'Sat Dec 12 2026' -> datetime.date"""
+    return datetime.strptime(normalize_date(date_string), "%a %b %d %Y").date()
+
+def norm_provider(provider):
+    """'Wang,' / 'Wang, R' / 'Wang' -> comma-free, whitespace-collapsed text"""
+    return re.sub(r'\s+', ' ', (provider or '').replace(',', ' ')).strip()
+
 def is_weekday(date_string):
-    """Works with or without commas. True ONLY if the day is positively Mon-Fri.
-    Anything unrecognized returns False (never alert on a date we can't read)."""
+    """True ONLY if the day is positively Mon-Fri. An unreadable date
+    returns False (never alert on a date we can't read)."""
     m = DAY_RE.match(date_string or '')
     if not m:
         return False
@@ -120,18 +144,23 @@ def should_alert(shift_type, date_string):
 
 # ==================== STATE (persisted via git commit) ====================
 
-def get_previous_shifts():
+def load_state():
+    """Returns (list_of_shifts, total_seen). Accepts the old format (a bare
+    list) as well as the new one ({"shifts": [...], "total_seen": N})."""
     if os.path.exists(STATE_FILE):
         try:
             with open(STATE_FILE, 'r') as f:
-                return json.load(f)
+                data = json.load(f)
+            if isinstance(data, list):
+                return data, 0
+            return data.get("shifts", []), int(data.get("total_seen", 0))
         except Exception:
-            return []
-    return []
+            return [], 0
+    return [], 0
 
-def save_shifts(shifts):
+def save_state(shifts, total_seen):
     with open(STATE_FILE, 'w') as f:
-        json.dump(shifts, f, indent=2)
+        json.dump({"total_seen": total_seen, "shifts": shifts}, f, indent=2)
 
 def format_shift(shift):
     return f"{normalize_date(shift['date'])}|{shift['hospital']}|{shift['shift_type']}"
@@ -139,14 +168,13 @@ def format_shift(shift):
 # ==================== NOTIFICATIONS ====================
 
 def get_calendar_events_for_date(shift_date_str):
-    """shift_date_str like 'Mon, Sep 7, 2026' -> fetch the calendar and return
+    """shift_date_str like 'Mon Sep 7 2026' -> fetch the calendar and return
     a list of event names occurring that day. Returns None if not configured
     or if something went wrong (so callers can skip the conflict line silently)."""
     if not GCAL_ICAL_URL:
         return None
     try:
-        date_part = normalize_date(shift_date_str).split(" ", 1)[1]  # "Sep 7 2026"
-        target_date = datetime.strptime(date_part, "%b %d %Y").date()
+        target_date = parse_shift_date(shift_date_str)
 
         response = requests.get(GCAL_ICAL_URL, timeout=15)
         response.raise_for_status()
@@ -191,10 +219,8 @@ def build_take_action_header(shift):
     body_json_safe = body_json.replace("'", "\\u0027")
 
     url = f"https://api.github.com/repos/{GH_REPO}/dispatches"
-    # ntfy's Actions header separates fields with commas, so any value that
-    # itself contains a comma (our JSON body does, e.g. "Mon, Sep 7, 2026")
-    # must be wrapped in quotes rather than escaped - this is what ntfy's
-    # own documentation examples do.
+    # ntfy's Actions header separates fields with commas, so the JSON body
+    # (which contains commas) must be wrapped in quotes.
     return (
         f"http, Take Shift, {url}, method=POST, "
         f"headers.Authorization=Bearer {GH_DISPATCH_TOKEN}, "
@@ -214,7 +240,6 @@ def send_ntfy(title, message, actions_header=None):
         else:
             logger.error(f"ntfy.sh error: {response.status_code} - {response.text}")
             if actions_header:
-                logger.error(f"Actions header that was sent: {actions_header}")
                 logger.info("Retrying without the Actions header so the notification still gets through")
                 retry = requests.post(url, data=message.encode('utf-8'),
                                        headers={"Title": title, "Priority": "high"})
@@ -247,7 +272,7 @@ def notify(title, body, actions_header=None):
     send_ntfy(title, body, actions_header=actions_header)
     send_email(title, body)
 
-# ==================== WEB SCRAPING ====================
+# ==================== LOGIN ====================
 
 def login_to_website(driver):
     """Log in if needed; if already logged in (session cookie), just continues."""
@@ -282,183 +307,288 @@ def login_to_website(driver):
 
     except Exception as e:
         logger.warning(f"Login flow raised an exception (may already be logged in, or a selector is wrong): {e}")
-        driver.save_screenshot("debug_screenshot.png")
-        with open("debug_page.html", "w", encoding="utf-8") as f:
-            f.write(driver.page_source)
-        logger.warning("Saved debug_screenshot.png and debug_page.html for inspection")
+        save_debug(driver)
 
     try:
-        WebDriverWait(driver, 10).until(
-            EC.presence_of_element_located((By.XPATH, "//button[contains(text(), 'List View')]"))
+        WebDriverWait(driver, 15).until(
+            EC.presence_of_element_located((By.XPATH, "//button[contains(., 'Calendar View')]"))
         )
-        logger.info("On advertised shifts page, ready to proceed")
     except Exception as e:
-        logger.error(f"Never reached the shifts list page: {e}")
-        driver.save_screenshot("debug_screenshot.png")
-        with open("debug_page.html", "w", encoding="utf-8") as f:
-            f.write(driver.page_source)
-        logger.error("Saved debug_screenshot.png and debug_page.html for inspection")
+        logger.error(f"Never reached the shifts page: {e}")
+        save_debug(driver)
         raise
 
-def click_list_view(driver):
-    btn = driver.find_element(By.XPATH, "//button[contains(text(), 'List View')]")
-    safe_click(driver, btn)
-    WebDriverWait(driver, 15).until(
-        EC.presence_of_element_located((By.XPATH, "//table//tbody//tr"))
-    )
-    time.sleep(1)  # let the last row or two settle in
-    logger.info("Clicked List View, table has loaded")
+    # If the sign-in button is STILL there, login did not actually work.
+    if driver.find_elements(By.XPATH, "//button[contains(text(), 'Sign In to Calendar')]"):
+        save_debug(driver)
+        raise RuntimeError("Login did not succeed - the 'Sign In to Calendar' button is still showing")
 
-def extract_shifts_from_table(driver):
-    shifts = []
-    rows = driver.find_elements(By.XPATH, "//table//tbody//tr")
-    logger.info(f"Found {len(rows)} rows on this page")
+    logger.info("On advertised shifts page, ready to proceed")
 
-    for row in rows:
-        try:
-            cells = row.find_elements(By.TAG_NAME, "td")
-            if len(cells) >= 3:
-                date = cells[0].text.strip()
-                hospital = cells[1].text.strip()
-                shift_type = cells[2].text.strip()
-                provider = cells[3].text.strip() if len(cells) > 3 else "Unknown"
+# ==================== CALENDAR VIEW ====================
+# Calendar structure on the site (verified live):
+#   month heading (text like "December 2026"), buttons titled
+#   "Previous month" / "Next month", and a div.grid.grid-cols-7 whose first 7
+#   children are the weekday headers and the rest are day cells. Days that
+#   belong to the neighbouring months have a "bg-gray-50" class - we IGNORE
+#   those, so a shift on e.g. Jan 1 is only ever read from the January grid.
+#   Each shift is a div.text-xs.p-2 card with 4 children:
+#   [shift type, provider, hospital, button]. A greyed-out button is
+#   disabled ("You are not eligible for this shift type").
 
-                if should_alert(shift_type, date):
-                    shifts.append({
-                        "date": date,
-                        "hospital": hospital,
-                        "shift_type": shift_type,
-                        "provider": provider
-                    })
-                    logger.info(f"Matched: {shift_type} on {date} at {hospital}")
-        except Exception:
-            continue
+HEADING_JS = r"""
+const re = /^[A-Z][a-z]+ \d{4}$/;
+for (const e of document.querySelectorAll('*')) {
+  if (e.children.length === 0 && re.test(e.textContent.trim())) return e.textContent.trim();
+}
+return null;
+"""
 
-    return shifts
+SCRAPE_JS = r"""
+const MONTHS = ['January','February','March','April','May','June','July','August','September','October','November','December'];
+const DAYS = ['Sun','Mon','Tue','Wed','Thu','Fri','Sat'];
+const MABB = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
+const re = /^[A-Z][a-z]+ \d{4}$/;
+let heading = null;
+for (const e of document.querySelectorAll('*')) {
+  if (e.children.length === 0 && re.test(e.textContent.trim())) { heading = e.textContent.trim(); break; }
+}
+if (!heading) return null;
+const parts = heading.split(' ');
+const mi = MONTHS.indexOf(parts[0]);
+const yr = parseInt(parts[1], 10);
+if (mi < 0) return null;
+const grid = document.querySelector('div.grid.grid-cols-7');
+const cards = [];
+if (grid) {
+  const cells = Array.from(grid.children).slice(7);
+  for (const c of cells) {
+    if (c.className.toString().indexOf('bg-gray-50') !== -1) continue;   // not this month
+    const day = parseInt(c.children[0].textContent.trim(), 10);
+    if (isNaN(day)) continue;
+    const d = new Date(Date.UTC(yr, mi, day));
+    const dateStr = DAYS[d.getUTCDay()] + ' ' + MABB[mi] + ' ' + day + ' ' + yr;
+    for (const card of c.querySelectorAll('div.text-xs.p-2')) {
+      const k = Array.from(card.children);
+      if (k.length < 3) continue;
+      const btn = card.querySelector('button');
+      cards.push({
+        date: dateStr,
+        shift_type: k[0].textContent.trim(),
+        provider: k[1].textContent.trim(),
+        hospital: k[2].textContent.trim(),
+        can_take: !!btn && !btn.disabled
+      });
+    }
+  }
+}
+return {heading: heading, cards: cards};
+"""
 
-def get_expected_page_count(driver):
-    """Read the site's own 'Page X of Y' text so we can verify we didn't stop early."""
-    import re
+FIND_BUTTON_JS = r"""
+const day = arguments[0], type = arguments[1], hospital = arguments[2], prov = arguments[3];
+const grid = document.querySelector('div.grid.grid-cols-7');
+if (!grid) return null;
+const cells = Array.from(grid.children).slice(7);
+for (const c of cells) {
+  if (c.className.toString().indexOf('bg-gray-50') !== -1) continue;
+  if (parseInt(c.children[0].textContent.trim(), 10) !== day) continue;
+  for (const card of c.querySelectorAll('div.text-xs.p-2')) {
+    const k = Array.from(card.children);
+    if (k.length < 3) continue;
+    const p = k[1].textContent.replace(/,/g, ' ').replace(/\s+/g, ' ').trim().toLowerCase();
+    if (k[0].textContent.trim() === type && k[2].textContent.trim() === hospital && p === prov) {
+      return card.querySelector('button');
+    }
+  }
+}
+return null;
+"""
+
+def read_heading(driver):
+    return driver.execute_script(HEADING_JS)
+
+def parse_heading(heading):
+    """'December 2026' -> (2026, 12)"""
+    name, year = heading.split()
+    return int(year), MONTH_NAMES.index(name) + 1
+
+def scrape_month(driver):
+    """Read the month currently on screen. The site fills in a month's shifts
+    a moment AFTER the month heading changes, so wait first, then keep
+    reading until three consecutive reads agree."""
+    time.sleep(1.5)
+    previous, same = None, 0
+    for _ in range(20):
+        current = driver.execute_script(SCRAPE_JS)
+        if current is None:
+            raise ScanError("Could not find the month heading on the calendar")
+        if previous is not None and current == previous:
+            same += 1
+            if same >= 2:
+                return current
+        else:
+            same = 0
+        previous = current
+        time.sleep(0.5)
+    return previous
+
+def calendar_is_empty(driver):
+    """The site replaces the WHOLE calendar (arrows included) with 'No
+    advertised shifts found' when nothing is advertised in the few months
+    around the month being viewed."""
+    return (bool(driver.find_elements(By.XPATH, "//*[contains(text(), 'No advertised shifts found')]"))
+            and not driver.find_elements(By.CSS_SELECTOR, "div.grid.grid-cols-7"))
+
+def click_month_arrow(driver, title, allow_end=False):
+    """Click 'Next month' / 'Previous month' and wait for the heading to change.
+    With allow_end=True, returns None if the calendar disappears because there
+    are no more advertised shifts in range (that is the end of the data, not
+    an error)."""
+    before = read_heading(driver)
+    button = driver.find_element(By.XPATH, f"//button[@title='{title}']")
+    safe_click(driver, button)
+    for _ in range(60):
+        time.sleep(0.2)
+        now = read_heading(driver)
+        if now and now != before:
+            return now
+        if allow_end and calendar_is_empty(driver):
+            time.sleep(2)   # make sure it isn't a momentary loading state
+            if calendar_is_empty(driver):
+                return None
+    raise ScanError(f"Clicked '{title}' but the calendar never moved off {before}")
+
+def go_to_month(driver, year, month):
+    """Navigate the calendar to the given month, whichever direction is needed."""
+    for _ in range(40):
+        heading = read_heading(driver)
+        if not heading:
+            raise ScanError("Lost the calendar while navigating")
+        cur = parse_heading(heading)
+        if cur == (year, month):
+            return
+        if click_month_arrow(driver, "Next month" if cur < (year, month) else "Previous month", allow_end=True) is None:
+            raise ScanError("The calendar went empty while navigating to the shift's month")
+    raise ScanError(f"Could not navigate to {MONTH_NAMES[month-1]} {year}")
+
+def wait_for_calendar(driver):
+    """Wait for the calendar grid. Returns False if the site says there are
+    no advertised shifts at all (in which case it shows no calendar)."""
+    def grid_or_empty(d):
+        if d.find_elements(By.CSS_SELECTOR, "div.grid.grid-cols-7"):
+            return "grid"
+        if d.find_elements(By.XPATH, "//*[contains(text(), 'No advertised shifts found')]"):
+            return "empty"
+        return False
+
     try:
-        candidates = driver.find_elements(
-            By.XPATH, "//*[contains(., 'Page') and contains(., 'of')]"
-        )
-        # Prefer the most specific (shortest text) match, since a broad match
-        # could otherwise grab a large parent container instead of the label itself
-        candidates = sorted(candidates, key=lambda el: len(el.text))
-        for el in candidates:
-            match = re.search(r"Page\s*(\d+)\s*of\s*(\d+)", el.text)
-            if match:
-                return int(match.group(2))
-        logger.warning(f"Found {len(candidates)} candidate element(s) but none matched 'Page X of Y' pattern")
-        return None
-    except Exception as e:
-        logger.warning(f"Could not read the site's own page-count indicator: {e}")
-        return None
+        state = WebDriverWait(driver, 20).until(grid_or_empty)
+    except Exception:
+        save_debug(driver)
+        raise ScanError("The calendar never appeared after logging in")
 
-def find_next_page_button(driver):
-    """Find the 'next page' arrow button by its position relative to the
-    'Page X of Y' text, rather than guessing its CSS class (which we don't
-    know and which the site doesn't label with visible text)."""
-    import re
-    candidates = driver.find_elements(By.XPATH, "//*[contains(., 'Page') and contains(., 'of')]")
-    candidates = sorted(candidates, key=lambda el: len(el.text))
-    target = None
-    for el in candidates:
-        if re.search(r"Page\s*\d+\s*of\s*\d+", el.text):
-            target = el
-            break
-    if target is None:
-        return None
+    if state == "empty":
+        # could be a momentary loading state - give it a moment and look again
+        time.sleep(5)
+        if driver.find_elements(By.CSS_SELECTOR, "div.grid.grid-cols-7"):
+            return True
+        return False
+    return True
 
-    container = target
-    for _ in range(5):
-        try:
-            container = container.find_element(By.XPATH, "..")
-        except Exception:
+def scan_calendar(driver, months_ahead):
+    """Scan the current month plus `months_ahead` more. Returns a dict:
+      cards        every shift card found (all shift types), de-duplicated
+      months       how many months were scanned
+      ended_early  True if the site ran out of advertised shifts before the
+                   horizon (it then hides the calendar - see calendar_is_empty)
+      last         (year, month) of the last month actually scanned"""
+    if not wait_for_calendar(driver):
+        logger.warning("Site says 'No advertised shifts found' - treating as zero shifts")
+        return {"cards": [], "months": 0, "ended_early": False, "last": None}
+
+    # Always start from the current month, whatever the page remembered
+    today_buttons = driver.find_elements(By.XPATH, "//button[normalize-space(.)='Today']")
+    if today_buttons:
+        safe_click(driver, today_buttons[0])
+        time.sleep(1)
+
+    first = scrape_month(driver)
+    all_cards = list(first["cards"])
+    logger.info(f"Scanned {first['heading']}: {len(first['cards'])} shift(s)")
+    year, month = parse_heading(first["heading"])
+    months_scanned = 1
+    ended_early = False
+
+    for _ in range(months_ahead):
+        month += 1
+        if month > 12:
+            month, year = 1, year + 1
+        expected = f"{MONTH_NAMES[month-1]} {year}"
+        heading = click_month_arrow(driver, "Next month", allow_end=True)
+        if heading is None:
+            # Nothing advertised in the months around this one: the site
+            # hides the calendar, so there is nothing further to reach.
+            month -= 1
+            if month < 1:
+                month, year = 12, year - 1
+            ended_early = True
+            logger.info(f"Calendar went empty at {expected} - no more advertised shifts in range; stopping here")
             break
-        buttons = container.find_elements(By.TAG_NAME, "button")
-        if len(buttons) >= 2:
-            return buttons[-1]  # last button next to the page text = the right/next arrow
+        if heading != expected:
+            save_debug(driver)
+            raise ScanError(f"Expected the calendar to show {expected} but it shows {heading}")
+        data = scrape_month(driver)
+        if data["heading"] != expected:
+            save_debug(driver)
+            raise ScanError(f"Expected {expected} but read {data['heading']}")
+        all_cards.extend(data["cards"])
+        months_scanned += 1
+        logger.info(f"Scanned {data['heading']}: {len(data['cards'])} shift(s)")
+
+    # Belt and braces: drop exact duplicates
+    seen, unique = set(), []
+    for c in all_cards:
+        key = (c["date"], c["hospital"], c["shift_type"], c["provider"])
+        if key not in seen:
+            seen.add(key)
+            unique.append(c)
+
+    logger.info(f"Total months scanned: {months_scanned}; shifts on calendar: {len(unique)}")
+    return {"cards": unique, "months": months_scanned, "ended_early": ended_early, "last": (year, month)}
+
+# ==================== TAKING A SHIFT ====================
+
+def find_take_button(driver, shift):
+    """Find the Take Shift button for this exact shift in the month currently
+    on screen. Returns the element or None."""
+    d = parse_shift_date(shift["date"])
+    return driver.execute_script(
+        FIND_BUTTON_JS, d.day, shift["shift_type"], shift["hospital"],
+        norm_provider(shift["provider"]).lower()
+    )
+
+def find_take_button_settled(driver, shift):
+    """Wait for the month's shifts to finish loading, then look for the shift
+    (a few passes, in case the site is slow to fill the calendar in)."""
+    for _ in range(3):
+        scrape_month(driver)          # waits until the grid stops changing
+        button = find_take_button(driver, shift)
+        if button is not None:
+            return button
     return None
 
-def navigate_pages(driver):
-    all_shifts = []
-    page_num = 1
-    expected_total_pages = get_expected_page_count(driver)
-    if expected_total_pages:
-        logger.info(f"Site reports {expected_total_pages} total page(s)")
-
-    while True:
-        logger.info(f"Scanning page {page_num}...")
-        signature_before_next = get_table_signature(driver)
-        all_shifts.extend(extract_shifts_from_table(driver))
-
-        next_button = find_next_page_button(driver)
-        if next_button is None:
-            logger.info("No 'next' button found (likely last page)")
-            break
-
-        if not next_button.is_enabled():
-            logger.info("Next button found but disabled - this is the last page")
-            break
-
-        safe_click(driver, next_button)
-        changed = wait_for_table_change(driver, signature_before_next, timeout=10)
-        if not changed:
-            logger.warning("Table did not visibly change after clicking next - "
-                           "may be reading stale data, stopping pagination here")
-            break
-        page_num += 1
-
-    logger.info(f"Total pages scanned: {page_num}")
-    if expected_total_pages and page_num != expected_total_pages:
-        error_msg = (
-            f"Site says {expected_total_pages} page(s) exist, "
-            f"but only {page_num} were scanned - some shifts may have been missed!"
-        )
-        logger.error(f"MISMATCH: {error_msg}")
-        notify("Shift Monitor Error", error_msg)
-    return all_shifts
-
-# ==================== AUTO-TAKE (SG shifts only) ====================
-
-def find_row_button_for_shift(driver, shift, max_pages=10):
-    """Search all pages for a row matching this shift's exact date/hospital/
-    shift_type/provider, and return its action button, or None if not found
-    (e.g. someone else already took it)."""
-    for _ in range(max_pages):
-        rows = driver.find_elements(By.XPATH, "//table//tbody//tr")
-        for row in rows:
-            try:
-                cells = row.find_elements(By.TAG_NAME, "td")
-                if len(cells) >= 4:
-                    if (normalize_date(cells[0].text) == normalize_date(shift['date']) and
-                            cells[1].text.strip() == shift['hospital'] and
-                            cells[2].text.strip() == shift['shift_type'] and
-                            cells[3].text.strip() == shift['provider']):
-                        buttons = row.find_elements(By.TAG_NAME, "button")
-                        if buttons:
-                            return buttons[0]
-            except Exception:
-                continue
-
-        next_button = find_next_page_button(driver)
-        if next_button is None or not next_button.is_enabled():
-            break
-        signature_before = get_table_signature(driver)
-        safe_click(driver, next_button)
-        wait_for_table_change(driver, signature_before, timeout=10)
-
-    return None
+def shift_still_listed(driver, shift):
+    scrape_month(driver)              # let the month finish loading first
+    return find_take_button(driver, shift) is not None
 
 def read_modal_shift_details(driver):
     """Read the Date/Hospital/Shift Type/Current Provider fields out of the
-    'Confirm Take Shift' modal, so we can verify before confirming."""
+    'Confirm Take Shift' box, so we can verify before confirming."""
     full_text = driver.find_element(By.TAG_NAME, "body").text
 
     def extract(label):
-        match = re.search(rf"{re.escape(label)}\s*\n?\s*(.+)", full_text)
+        match = re.search(rf"{re.escape(label)}[ \t]*\n?[ \t]*(.+)", full_text)
         return match.group(1).strip() if match else None
 
     return {
@@ -468,25 +598,50 @@ def read_modal_shift_details(driver):
         "provider": extract("Current Provider:"),
     }
 
-def attempt_auto_take(driver, shift):
-    """Re-locate a newly detected shift, click Take Shift, verify the
-    confirmation modal matches exactly, then Confirm or back out with Cancel.
-    Returns a status string describing what happened. Safe to call whether
-    the driver is already logged in (mid-run) or completely fresh (a
-    standalone take-shift run triggered by a notification tap)."""
-    logger.info(f"Attempting auto-take for shift: {shift}")
+def provider_matches(modal_provider, shift_provider):
+    """The calendar shows 'Wang,' while the box shows 'Wang, R' - compare the
+    last name (what the calendar shows) against the start of the full name."""
+    m = norm_provider(modal_provider).lower()
+    s = norm_provider(shift_provider).lower()
+    return bool(s) and (m == s or m.startswith(s + " "))
+
+def modal_matches(details, shift):
+    try:
+        date_ok = parse_shift_date(details.get("date")) == parse_shift_date(shift["date"])
+    except Exception:
+        date_ok = False
+    return (
+        date_ok and
+        details.get("hospital") == shift["hospital"] and
+        details.get("shift_type") == shift["shift_type"] and
+        provider_matches(details.get("provider"), shift["provider"])
+    )
+
+def click_modal_button(driver, label):
+    button = WebDriverWait(driver, 10).until(
+        EC.element_to_be_clickable((By.XPATH, f"//button[normalize-space(.)='{label}']"))
+    )
+    safe_click(driver, button)
+
+def attempt_auto_take(driver, shift, dry_run=True):
+    """Log in, open the shift's month, click its Take Shift button, verify the
+    confirmation box matches exactly, then Confirm (or, in dry-run mode,
+    Cancel). Returns a status string:
+      taken, dry_run_ok, unavailable, mismatch, not_found, unverified, error"""
+    logger.info(f"Attempting take (dry_run={dry_run}) for shift: {shift}")
     try:
         login_to_website(driver)
-        click_list_view(driver)
+        wait_for_calendar(driver)
+        d = parse_shift_date(shift["date"])
+        go_to_month(driver, d.year, d.month)
 
-        button = find_row_button_for_shift(driver, shift)
+        button = find_take_button_settled(driver, shift)
         if button is None:
-            logger.warning("Could not re-locate this shift - it may already be taken")
+            logger.warning("Could not find this shift on the calendar - it may already be taken")
             return "not_found"
 
-        button_text = button.text.strip()
-        if button_text != "Take Shift":
-            logger.info(f"Shift not available to take (button says '{button_text}')")
+        if button.get_attribute("disabled") is not None or not button.is_enabled():
+            logger.info("Shift is shown but its button is greyed out (not takeable)")
             return "unavailable"
 
         safe_click(driver, button)
@@ -494,89 +649,142 @@ def attempt_auto_take(driver, shift):
         WebDriverWait(driver, 10).until(
             EC.presence_of_element_located((By.XPATH, "//*[contains(text(), 'Confirm Take Shift')]"))
         )
-        modal_details = read_modal_shift_details(driver)
-        logger.info(f"Confirmation modal shows: {modal_details}")
+        details = read_modal_shift_details(driver)
+        logger.info(f"Confirmation box shows: {details}")
 
-        matches = (
-            normalize_date(modal_details.get("date")) == normalize_date(shift["date"]) and
-            modal_details.get("hospital") == shift["hospital"] and
-            modal_details.get("shift_type") == shift["shift_type"] and
-            modal_details.get("provider") == shift["provider"]
-        )
-
-        if matches:
-            confirm_button = driver.find_element(By.XPATH, "//button[normalize-space(.)='Confirm']")
-            safe_click(driver, confirm_button)
-            logger.info("Confirmed - shift taken")
-            return "taken"
-        else:
-            logger.error(f"Modal mismatch - expected {shift}, got {modal_details}. Cancelling.")
-            driver.save_screenshot("debug_screenshot.png")
-            with open("debug_page.html", "w", encoding="utf-8") as f:
-                f.write(driver.page_source)
+        if not modal_matches(details, shift):
+            logger.error(f"Box mismatch - expected {shift}, got {details}. Cancelling.")
+            save_debug(driver)
             try:
-                cancel_button = driver.find_element(By.XPATH, "//button[normalize-space(.)='Cancel']")
-                safe_click(driver, cancel_button)
+                click_modal_button(driver, "Cancel")
             except Exception:
                 pass
             return "mismatch"
 
-    except Exception as e:
-        logger.error(f"Error during auto-take attempt: {e}")
+        if dry_run:
+            click_modal_button(driver, "Cancel")
+            logger.info("DRY RUN: reached the Confirm box, everything matched - clicked Cancel")
+            return "dry_run_ok"
+
+        click_modal_button(driver, "Confirm")
+        logger.info("Clicked Confirm - checking that the shift was really taken")
+
         try:
-            driver.save_screenshot("debug_screenshot.png")
-            with open("debug_page.html", "w", encoding="utf-8") as f:
-                f.write(driver.page_source)
+            WebDriverWait(driver, 10).until(
+                EC.invisibility_of_element_located((By.XPATH, "//*[contains(text(), 'Confirm Take Shift')]"))
+            )
         except Exception:
-            pass
+            save_debug(driver)
+            return "unverified"
+
+        # The shift should disappear from the advertised calendar.
+        time.sleep(2)
+        for attempt in range(2):
+            try:
+                refresh = driver.find_element(By.XPATH, "//button[contains(., 'Refresh')]")
+                safe_click(driver, refresh)
+                time.sleep(2)
+            except Exception:
+                pass
+            if not wait_for_calendar(driver):
+                # The site hides the calendar entirely once nothing is
+                # advertised nearby - so the shift is certainly gone.
+                logger.info("Calendar is now empty - the shift is gone, so it was taken")
+                return "taken"
+            go_to_month(driver, d.year, d.month)
+            if not shift_still_listed(driver, shift):
+                logger.info("Shift is gone from the advertised calendar - taken")
+                return "taken"
+        save_debug(driver)
+        return "unverified"
+
+    except Exception as e:
+        logger.error(f"Error during take attempt: {e}")
+        save_debug(driver)
         return "error"
 
-# ==================== MAIN (single run) ====================
-
 def build_result_notification(shift, result):
+    t = shift['shift_type']
+    details = f"Date: {shift['date']}\nHospital: {shift['hospital']}\nProvider: {norm_provider(shift['provider'])}"
     title = {
-        "taken": f"Taken - {shift['shift_type']}",
-        "unavailable": f"Not Available - {shift['shift_type']}",
-        "mismatch": f"Verification Failed - {shift['shift_type']}",
-        "not_found": f"Could Not Find Shift - {shift['shift_type']}",
-        "error": f"Error Taking Shift - {shift['shift_type']}",
-    }.get(result, f"Auto-Take Result - {shift['shift_type']}")
+        "taken": f"Taken - {t}",
+        "dry_run_ok": f"Dry Run OK - {t}",
+        "unavailable": f"Not Available - {t}",
+        "mismatch": f"Verification Failed - {t}",
+        "not_found": f"Could Not Find Shift - {t}",
+        "unverified": f"Check Manually - {t}",
+        "error": f"Error Taking Shift - {t}",
+    }.get(result, f"Take Result - {t}")
     body = {
-        "taken": f"Successfully took the shift.\nDate: {shift['date']}\nHospital: {shift['hospital']}\nProvider: {shift['provider']}",
-        "unavailable": f"Shift was no longer available to take.\nDate: {shift['date']}\nHospital: {shift['hospital']}",
-        "mismatch": f"Found the shift but confirmation details didn't match - backed out without taking it. Check manually.\nDate: {shift['date']}\nHospital: {shift['hospital']}",
-        "not_found": f"Could not find this shift again - it may already be taken.\nDate: {shift['date']}\nHospital: {shift['hospital']}",
-        "error": f"An error occurred trying to take this shift. Check manually.\nDate: {shift['date']}\nHospital: {shift['hospital']}",
+        "taken": f"Successfully took the shift.\n{details}",
+        "dry_run_ok": ("DRY RUN: I logged in, found the shift, opened the Confirm box, and everything "
+                       "matched. I clicked Cancel, so the shift was NOT taken. Set the TAKE_DRY_RUN "
+                       f"secret to false to take shifts for real.\n{details}"),
+        "unavailable": f"The shift is still listed but its Take button is greyed out, so it can't be taken.\n{details}",
+        "mismatch": f"Found the shift but the confirmation box didn't match - backed out without taking it. Check manually.\n{details}",
+        "not_found": f"Could not find this shift on the calendar - it may already be taken.\n{details}",
+        "unverified": f"I clicked Confirm but could not verify the shift was taken. Please check the site.\n{details}",
+        "error": f"An error occurred trying to take this shift. Check manually.\n{details}",
     }.get(result, str(result))
     return title, body
 
-def run_check():
+# ==================== MAIN (single run) ====================
+
+def make_driver():
     chrome_options = Options()
     chrome_options.add_argument("--headless=new")
     chrome_options.add_argument("--no-sandbox")
     chrome_options.add_argument("--disable-dev-shm-usage")
+    chrome_options.add_argument("--window-size=1600,1200")
     chrome_options.add_argument("--disable-blink-features=AutomationControlled")
-
     driver = webdriver.Chrome(options=chrome_options)
     driver.set_page_load_timeout(30)
+    return driver
 
+def run_check():
+    driver = make_driver()
     try:
         logger.info("=" * 60)
         logger.info("Starting shift check")
 
         login_to_website(driver)
-        click_list_view(driver)
-        current_shifts = navigate_pages(driver)
+        scan = scan_calendar(driver, MONTHS_AHEAD)
+        cards = scan["cards"]
+        total_seen = len(cards)
+
+        current_shifts = []
+        for c in cards:
+            if should_alert(c["shift_type"], c["date"]):
+                shift = {
+                    "date": c["date"],
+                    "hospital": c["hospital"],
+                    "shift_type": c["shift_type"],
+                    "provider": norm_provider(c["provider"]),
+                    "can_take": c["can_take"],
+                }
+                current_shifts.append(shift)
+                logger.info(f"Matched: {shift['shift_type']} on {shift['date']} at {shift['hospital']}"
+                            f" ({'takeable' if shift['can_take'] else 'not takeable'})")
         logger.info(f"Total matching shifts this run: {len(current_shifts)}")
 
-        previous_shifts = get_previous_shifts()
+        previous_shifts, previous_total = load_state()
         previous_ids = set(format_shift(s) for s in previous_shifts)
-
         new_shifts = [s for s in current_shifts if format_shift(s) not in previous_ids]
+
+        # Sanity check: a calendar that was full last time and is suddenly
+        # completely empty usually means a login/session problem, not reality.
+        if total_seen == 0 and previous_total >= 5:
+            warn = (f"The calendar showed ZERO shifts, but the last run saw {previous_total}. "
+                    "This is usually a login or website problem. Check the site.")
+            logger.warning(warn)
+            notify("Shift Monitor Warning", warn)
 
         if new_shifts:
             logger.info(f"Found {len(new_shifts)} NEW shifts - sending alerts")
             for shift in new_shifts:
+                is_sg = 'SG' in shift['shift_type']
+                will_auto_take = is_sg and AUTO_TAKE_SG and shift['can_take']
+
                 title = f"Alert - {shift['shift_type']}"
                 body = (
                     f"Date: {shift['date']}\n"
@@ -584,23 +792,38 @@ def run_check():
                     f"Provider: {shift['provider']}"
                     f"{format_conflict_line(shift['date'])}"
                 )
-                # SG shifts are auto-taken separately below with no button needed.
-                # Everything else gets a tap-to-take button, if configured.
-                action_header = None if 'SG' in shift['shift_type'] else build_take_action_header(shift)
+                action_header = None
+                if shift['can_take'] and not will_auto_take:
+                    action_header = build_take_action_header(shift)
+                elif not shift['can_take']:
+                    body += "\n\nNote: the site shows this one as not takeable by you."
                 notify(title, body, actions_header=action_header)
 
-            sg_new_shifts = [s for s in new_shifts if 'SG' in s['shift_type']]
-            if sg_new_shifts and not AUTO_TAKE_SG:
-                logger.info(f"AUTO_TAKE_SG is disabled - skipping auto-take for {len(sg_new_shifts)} SG shift(s)")
-            elif sg_new_shifts:
-                for shift in sg_new_shifts:
-                    result = attempt_auto_take(driver, shift)
+            sg_new = [s for s in new_shifts if 'SG' in s['shift_type'] and s['can_take']]
+            if sg_new and not AUTO_TAKE_SG:
+                logger.info(f"AUTO_TAKE_SG is disabled - skipping auto-take for {len(sg_new)} SG shift(s)")
+            elif sg_new:
+                for shift in sg_new:
+                    result = attempt_auto_take(driver, shift, dry_run=TAKE_DRY_RUN)
                     result_title, result_body = build_result_notification(shift, result)
                     notify(result_title, result_body)
         else:
             logger.info("No new shifts detected")
 
-        save_shifts(current_shifts)
+        state_shifts = [{k: v for k, v in s.items() if k != "can_take"} for s in current_shifts]
+        if scan["ended_early"] and scan["last"]:
+            # We could not see months past where the site hid the calendar, so
+            # keep what we already knew about those months (otherwise they
+            # would be re-announced as "new" if they reappear later).
+            current_ids = set(format_shift(s) for s in state_shifts)
+            for s in previous_shifts:
+                try:
+                    d = parse_shift_date(s["date"])
+                except Exception:
+                    continue
+                if (d.year, d.month) > scan["last"] and format_shift(s) not in current_ids:
+                    state_shifts.append(s)
+        save_state(state_shifts, total_seen)
         logger.info("State saved")
 
     finally:
@@ -616,18 +839,11 @@ def run_take_single_shift():
         "shift_type": os.environ.get("TAKE_SHIFT_TYPE", ""),
         "provider": os.environ.get("TAKE_SHIFT_PROVIDER", ""),
     }
-    logger.info(f"Take-single-shift mode triggered for: {shift}")
+    logger.info(f"Take-single-shift mode triggered for: {shift} (dry run: {TAKE_DRY_RUN})")
 
-    chrome_options = Options()
-    chrome_options.add_argument("--headless=new")
-    chrome_options.add_argument("--no-sandbox")
-    chrome_options.add_argument("--disable-dev-shm-usage")
-    chrome_options.add_argument("--disable-blink-features=AutomationControlled")
-
-    driver = webdriver.Chrome(options=chrome_options)
-    driver.set_page_load_timeout(30)
+    driver = make_driver()
     try:
-        result = attempt_auto_take(driver, shift)
+        result = attempt_auto_take(driver, shift, dry_run=TAKE_DRY_RUN)
     finally:
         driver.quit()
 
