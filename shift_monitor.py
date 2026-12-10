@@ -437,13 +437,28 @@ def parse_heading(heading):
 def scrape_month(driver):
     """Read the month currently on screen. The site fills in a month's shifts
     a moment AFTER the month heading changes, so wait first, then keep
-    reading until three consecutive reads agree."""
+    reading until three consecutive reads agree.
+
+    Returns None if the calendar has disappeared because the site has no
+    advertised shifts in range (it changes the heading first and only then,
+    once its data arrives, replaces the whole calendar with 'No advertised
+    shifts found')."""
     time.sleep(1.5)
-    previous, same = None, 0
-    for _ in range(20):
+    previous, same, missing = None, 0, 0
+    for _ in range(30):
         current = driver.execute_script(SCRAPE_JS)
         if current is None:
-            raise ScanError("Could not find the month heading on the calendar")
+            if calendar_is_empty(driver):
+                time.sleep(1)               # make sure it isn't a momentary state
+                if calendar_is_empty(driver):
+                    return None
+            missing += 1
+            if missing >= 8:
+                raise ScanError("Could not find the month heading on the calendar")
+            previous, same = None, 0
+            time.sleep(0.5)
+            continue
+        missing = 0
         if previous is not None and current == previous:
             same += 1
             if same >= 2:
@@ -535,6 +550,9 @@ def scan_calendar(driver, months_ahead):
         time.sleep(1)
 
     first = scrape_month(driver)
+    if first is None:
+        logger.warning("Calendar emptied right after loading - treating as zero shifts")
+        return {"cards": [], "months": 0, "ended_early": False, "last": None}
     all_cards = list(first["cards"])
     logger.info(f"Scanned {first['heading']}: {len(first['cards'])} shift(s)")
     year, month = parse_heading(first["heading"])
@@ -560,6 +578,15 @@ def scan_calendar(driver, months_ahead):
             save_debug(driver)
             raise ScanError(f"Expected the calendar to show {expected} but it shows {heading}")
         data = scrape_month(driver)
+        if data is None:
+            # The heading moved on but the site then hid the calendar: there
+            # are no advertised shifts in range from this month onward.
+            month -= 1
+            if month < 1:
+                month, year = 12, year - 1
+            ended_early = True
+            logger.info(f"Calendar went empty at {expected} - no more advertised shifts in range; stopping here")
+            break
         if data["heading"] != expected:
             save_debug(driver)
             raise ScanError(f"Expected {expected} but read {data['heading']}")
@@ -603,7 +630,8 @@ def find_take_button_settled(driver, shift, timeout=10):
         time.sleep(0.4)
 
 def shift_still_listed(driver, shift):
-    scrape_month(driver)              # let the month finish loading first
+    if scrape_month(driver) is None:  # let the month finish loading first
+        return False                  # calendar emptied: nothing is advertised any more
     return find_take_button(driver, shift) is not None
 
 def read_modal_shift_details(driver):
