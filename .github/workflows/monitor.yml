@@ -2,7 +2,7 @@ name: PVMG Shift Monitor
 
 on:
   workflow_dispatch:
-    # Triggered every 30 minutes by an external cron service (cron-job.org),
+    # Triggered every 20 minutes by an external cron service (cron-job.org),
     # since GitHub's own built-in schedule trigger proved unreliable for
     # this account - see the long troubleshooting history for details.
     # Can still be run manually from the Actions tab for testing too.
@@ -33,6 +33,7 @@ jobs:
           PVMG_PASSWORD: ${{ secrets.PVMG_PASSWORD }}
           NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
           AUTO_TAKE_SG: ${{ secrets.AUTO_TAKE_SG }}
+          TAKE_DRY_RUN: ${{ secrets.TAKE_DRY_RUN }}
           GCAL_ICAL_URL: ${{ secrets.GCAL_ICAL_URL }}
           GH_DISPATCH_TOKEN: ${{ secrets.GH_DISPATCH_TOKEN }}
           GH_REPO: ${{ secrets.GH_REPO }}
