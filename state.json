@@ -1,12 +1,6 @@
 {
-  "total_seen": 30,
+  "total_seen": 29,
   "shifts": [
-    {
-      "date": "Wed Dec 30 2026",
-      "hospital": "San Gabriel Valley Medical Center",
-      "shift_type": "SG Main",
-      "provider": "Cadogan"
-    },
     {
       "date": "Thu Dec 31 2026",
       "hospital": "Huntington Hospital",
