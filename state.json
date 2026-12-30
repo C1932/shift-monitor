@@ -1,11 +1,17 @@
 {
-  "total_seen": 30,
+  "total_seen": 31,
   "shifts": [
     {
       "date": "Thu Dec 31 2026",
       "hospital": "Huntington Hospital",
       "shift_type": "Third",
       "provider": "Wang"
+    },
+    {
+      "date": "Sun May 9 2027",
+      "hospital": "San Gabriel Valley Medical Center",
+      "shift_type": "SG Main",
+      "provider": "Hult"
     },
     {
       "date": "Mon May 31 2027",
