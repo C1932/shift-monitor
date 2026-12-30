@@ -543,6 +543,37 @@ def wait_for_calendar(driver):
         return False
     return True
 
+def recover_skipped_month(driver, expected_ym, landed_heading):
+    """The calendar was asked to go to the next month but landed on a LATER
+    one (a site bug seen on the 29th-31st: Jan -> Mar). Click 'Previous month'
+    until the expected month is showing, then return its heading. Anything
+    else (landed earlier, too far away, still wrong after going back) is an
+    error - never read the wrong month."""
+    year, month = expected_ym
+    expected = f"{MONTH_NAMES[month-1]} {year}"
+    try:
+        landed = parse_heading(landed_heading)
+    except Exception:
+        landed = None
+    if landed is None or landed <= expected_ym or (landed[0] * 12 + landed[1]) - (year * 12 + month) > 3:
+        save_debug(driver)
+        raise ScanError(f"Expected the calendar to show {expected} but it shows {landed_heading}")
+    logger.warning(f"The site skipped {expected} and jumped to {landed_heading} - going back to it")
+    heading = landed_heading
+    for _ in range(4):
+        heading = click_month_arrow(driver, "Previous month")
+        if heading == expected:
+            logger.info(f"Back on {expected}")
+            return heading
+        try:
+            cur = parse_heading(heading)
+        except Exception:
+            cur = None
+        if cur is None or cur < expected_ym:
+            break
+    save_debug(driver)
+    raise ScanError(f"Expected the calendar to show {expected}; it showed {landed_heading} and going back ended on {heading}")
+
 def scan_calendar(driver, months_ahead):
     """Scan the current month plus `months_ahead` more. Returns a dict:
       cards        every shift card found (all shift types), de-duplicated
@@ -586,8 +617,10 @@ def scan_calendar(driver, months_ahead):
             logger.info(f"Calendar went empty at {expected} - no more advertised shifts in range; stopping here")
             break
         if heading != expected:
-            save_debug(driver)
-            raise ScanError(f"Expected the calendar to show {expected} but it shows {heading}")
+            # The site sometimes jumps past a month (on the 29th-31st its
+            # "next month" can overflow, e.g. Jan -> Mar). Step back to the
+            # skipped month; if that doesn't work, fail loudly.
+            heading = recover_skipped_month(driver, (year, month), heading)
         data = scrape_month(driver)
         if data is None:
             # The heading moved on but the site then hid the calendar: there
